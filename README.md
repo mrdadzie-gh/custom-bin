@@ -1,4 +1,4 @@
-# customBin
+# custom-bin
 
 A personal project to learn Bash scripting by writing one custom script a day.
 
