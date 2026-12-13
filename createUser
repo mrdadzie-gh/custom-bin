@@ -1,31 +1,173 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
 
+readonly script_name="$(basename "${BASH_SOURCE[0]}")"
+readonly primary_log_file="/var/log/${script_name%.sh}.log"
+readonly fallback_log_file="/tmp/${script_name%.sh}-${EUID:-unknown}.log"
 
-prompt_password() {
-  read -sp "Enter a password: " user_pw
-  echo "$user_pw"
-}
+log_file=""
+new_pw=""
 
-create_user() {
-  local username=$1
-  echo "Checking user: $username"
-  if grep -q "^$username:" /etc/passwd ; then
-	echo "User $username already exists on $HOSTNAME"
+init_logging() {
+  if touch "$primary_log_file" 2>/dev/null && chmod 600 "$primary_log_file" 2>/dev/null; then
+    log_file="$primary_log_file"
   else
-	echo "Creating user $username"
-	sudo useradd -s /bin/bash -m $username
-	echo "$username:$new_pw" | sudo chpasswd
+    touch "$fallback_log_file"
+    chmod 600 "$fallback_log_file"
+    log_file="$fallback_log_file"
+    log_warn "Cannot write to $primary_log_file; logging to $log_file instead."
   fi
 }
 
-new_pw=$(prompt_password)
-if [[ $# -eq 0 ]]
-then
-	read -p "Enter a username: " user_name
-	create_user $user_name
-else
-	for u in $@ ; do
-		user_name=$u
-		create_user $user_name
-	done
-fi
+log_msg() {
+  local level="$1"
+  shift
+  local message="$*"
+  local timestamp
+  timestamp="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  local formatted="[$timestamp] [$level] $message"
+
+  printf '%s\n' "$formatted" >&2
+  if [[ -n "${log_file:-}" && -w "$log_file" ]]; then
+    printf '%s\n' "$formatted" >>"$log_file"
+  fi
+}
+
+log_info()  { log_msg "INFO" "$@"; }
+log_warn()  { log_msg "WARN" "$@"; }
+log_error() { log_msg "ERROR" "$@"; }
+
+cleanup() {
+  # Clear sensitive password material from memory on exit
+  new_pw=""
+  unset new_pw
+}
+trap cleanup EXIT
+
+require_root_and_tools() {
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    log_error "This script must be run as root (for example: sudo $0 [username...])."
+    exit 1
+  fi
+
+  local cmd
+  for cmd in useradd chpasswd getent; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      log_error "Required command '$cmd' was not found in PATH."
+      exit 1
+    fi
+  done
+}
+
+validate_username() {
+  local username="$1"
+  # Standard POSIX/Linux username format: lowercase letters/underscore first, then alphanumerics, _, ., -
+  if [[ ! "$username" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    log_error "Invalid username '$username'. Must start with a lowercase letter or '_' and contain only [a-z0-9_-] (max 32 chars)."
+    return 1
+  fi
+  return 0
+}
+
+prompt_password() {
+  local pw1=""
+  local pw2=""
+
+  if [[ ! -t 0 ]]; then
+    log_error "Standard input is not a TTY; cannot interactively prompt for a password."
+    exit 1
+  fi
+
+  read -rsp "Enter a password: " pw1
+  printf '\n' >&2
+
+  if [[ -z "$pw1" ]]; then
+    log_error "Password cannot be empty."
+    exit 1
+  fi
+
+  read -rsp "Confirm password: " pw2
+  printf '\n' >&2
+
+  if [[ "$pw1" != "$pw2" ]]; then
+    log_error "Passwords do not match."
+    exit 1
+  fi
+
+  new_pw="$pw1"
+  pw1=""
+  pw2=""
+}
+
+user_exists() {
+  local username="$1"
+  getent passwd "$username" >/dev/null 2>&1
+}
+
+create_user() {
+  local username="$1"
+  local host="${HOSTNAME:-$(uname -n)}"
+
+  if ! validate_username "$username"; then
+    return 1
+  fi
+
+  log_info "Checking user '$username' on '$host'."
+  if user_exists "$username"; then
+    log_warn "User '$username' already exists on '$host'; skipping."
+    return 0
+  fi
+
+  log_info "Creating user '$username' with home directory and /bin/bash shell."
+  if ! useradd -s /bin/bash -m "$username"; then
+    log_error "Failed to create user '$username' via useradd."
+    return 1
+  fi
+
+  if ! printf '%s:%s\n' "$username" "$new_pw" | chpasswd; then
+    log_error "User '$username' was created, but setting the password via chpasswd failed."
+    return 1
+  fi
+
+  log_info "Successfully created user '$username' and set password."
+  return 0
+}
+
+main() {
+  init_logging
+  require_root_and_tools
+
+  local -a targets=()
+  local single_user=""
+
+  if [[ "$#" -eq 0 ]]; then
+    if [[ ! -t 0 ]]; then
+      log_error "No usernames passed and stdin is not a TTY."
+      exit 1
+    fi
+    read -rp "Enter a username: " single_user
+    targets+=("$single_user")
+  else
+    targets=("$@")
+  fi
+
+  prompt_password
+
+  local failures=0
+  local u
+  for u in "${targets[@]}"; do
+    if ! create_user "$u"; then
+      failures=$((failures + 1))
+    fi
+  done
+
+  if [[ "$failures" -gt 0 ]]; then
+    log_error "Completed with $failures failure(s). Check log: $log_file"
+    exit 1
+  fi
+
+  log_info "All requested user operations completed cleanly. Log: $log_file"
+}
+
+main "$@"
